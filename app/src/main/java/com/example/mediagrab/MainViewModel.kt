@@ -2,6 +2,7 @@ package com.example.mediagrab
 
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -13,10 +14,13 @@ data class UiState(
     val url: String = "",
     val loadingInfo: Boolean = false,
     val info: MediaInfo? = null,
+    val playlist: PlaylistInfo? = null,
     val selectedPreset: Preset? = null,
+    val selectedEntries: Set<Int> = emptySet(),
     val message: String? = null,
     val updatingEngine: Boolean = false,
     val engineMessage: String? = null,
+    val clipLink: String? = null,
 )
 
 class MainViewModel : ViewModel() {
@@ -34,6 +38,7 @@ class MainViewModel : ViewModel() {
     val engineError = app.engineError
 
     private var fetchJob: Job? = null
+    private var lastHandledClip: String? = null
 
     fun onUrlChange(url: String) = _state.update { it.copy(url = url, message = null) }
 
@@ -41,22 +46,38 @@ class MainViewModel : ViewModel() {
 
     /** Fetch info for a link typed on Home or for the page open in the browser. */
     fun fetch(url: String = _state.value.url) {
-        val clean = url.trim()
-        if (clean.isEmpty()) return
+        val clean = extractUrl(url)
+        if (clean == null) {
+            _state.update { it.copy(message = "Please paste a valid link (it should start with http)") }
+            return
+        }
         fetchJob?.cancel()
         fetchJob = viewModelScope.launch {
-            _state.update { it.copy(url = clean, loadingInfo = true, info = null, message = null) }
+            _state.update {
+                it.copy(url = clean, loadingInfo = true, info = null, playlist = null, message = null, clipLink = null)
+            }
             runCatching { repo.fetchInfo(clean) }
-                .onSuccess { info ->
-                    _state.update {
-                        it.copy(
-                            loadingInfo = false,
-                            info = info,
-                            selectedPreset = pickPreset(info.presets, Settings.defaultQuality.value),
-                        )
+                .onSuccess { result ->
+                    when (result) {
+                        is FetchResult.Single -> _state.update {
+                            it.copy(
+                                loadingInfo = false,
+                                info = result.info,
+                                selectedPreset = pickPreset(result.info.presets, Settings.defaultQuality.value),
+                            )
+                        }
+                        is FetchResult.Playlist -> _state.update {
+                            it.copy(
+                                loadingInfo = false,
+                                playlist = result.info,
+                                selectedPreset = pickPreset(PLAYLIST_PRESETS, Settings.defaultQuality.value),
+                                selectedEntries = result.info.entries.indices.toSet(),
+                            )
+                        }
                     }
                 }
                 .onFailure { e ->
+                    if (e is CancellationException) return@onFailure
                     _state.update { it.copy(loadingInfo = false, message = DownloadService.friendlyError(e)) }
                 }
         }
@@ -64,17 +85,62 @@ class MainViewModel : ViewModel() {
 
     fun dismissInfo() {
         fetchJob?.cancel()
-        _state.update { it.copy(info = null, loadingInfo = false) }
+        _state.update { it.copy(info = null, playlist = null, loadingInfo = false) }
+    }
+
+    // ---- playlist selection ----
+
+    fun togglePlaylistEntry(index: Int) = _state.update {
+        val next = if (index in it.selectedEntries) it.selectedEntries - index else it.selectedEntries + index
+        it.copy(selectedEntries = next)
+    }
+
+    fun selectAllPlaylist(all: Boolean) = _state.update {
+        val size = it.playlist?.entries?.size ?: 0
+        it.copy(selectedEntries = if (all) (0 until size).toSet() else emptySet())
     }
 
     /** Adds to the queue; the foreground service does the work. */
     fun addToQueue() {
         val s = _state.value
-        val info = s.info ?: return
         val preset = s.selectedPreset ?: return
-        DownloadCenter.enqueue(app, s.url.trim(), info, preset)
-        _state.update { it.copy(message = "Added to queue", info = null, url = "") }
+        val playlist = s.playlist
+        if (playlist != null) {
+            val chosen = playlist.entries.filterIndexed { i, _ -> i in s.selectedEntries }
+            if (chosen.isEmpty()) return
+            DownloadCenter.enqueuePlaylist(app, chosen, preset)
+            _state.update { it.copy(message = "${chosen.size} videos added to queue", playlist = null, url = "") }
+        } else {
+            val info = s.info ?: return
+            DownloadCenter.enqueue(app, s.url.trim(), info, preset)
+            _state.update { it.copy(message = "Added to queue", info = null, url = "") }
+        }
     }
+
+    // ---- clipboard banner ----
+
+    fun onClipboardText(text: String) {
+        if (!Settings.clipboardBanner.value) return
+        val link = extractUrl(text) ?: return
+        val s = _state.value
+        if (link == lastHandledClip || link == s.url) return
+        if (s.info != null || s.playlist != null || s.loadingInfo) return
+        _state.update { it.copy(clipLink = link) }
+    }
+
+    fun dismissClip() {
+        lastHandledClip = _state.value.clipLink
+        _state.update { it.copy(clipLink = null) }
+    }
+
+    fun useClip() {
+        val link = _state.value.clipLink ?: return
+        lastHandledClip = link
+        _state.update { it.copy(clipLink = null, url = link) }
+        fetch(link)
+    }
+
+    // ---- engine ----
 
     fun updateEngine() {
         viewModelScope.launch {
@@ -88,6 +154,9 @@ class MainViewModel : ViewModel() {
 
     /** Free space where downloads are staged before being copied to Downloads. */
     fun freeSpaceBytes(): Long = app.cacheDir.usableSpace
+
+    private fun extractUrl(text: String): String? =
+        Regex("https?://[^\\s]+").find(text)?.value?.trimEnd(')', ']', '.', ',', '"', '\'')
 
     private fun pickPreset(presets: List<Preset>, quality: String): Preset? = when (quality) {
         "best" -> presets.firstOrNull()

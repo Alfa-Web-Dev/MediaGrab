@@ -10,7 +10,6 @@ import android.content.Intent
 import android.content.pm.ServiceInfo
 import android.net.ConnectivityManager
 import android.net.NetworkCapabilities
-import android.net.Uri
 import android.os.IBinder
 import androidx.core.app.NotificationCompat
 import androidx.core.app.ServiceCompat
@@ -22,161 +21,137 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
-import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.withTimeoutOrNull
-import java.util.concurrent.atomic.AtomicLong
 
-/**
- * Foreground service: keeps downloads alive when the app is closed and shows ONE notification
- * with overall progress and a "Cancel all" button. Up to Settings.concurrent items run in parallel.
- */
+/** Runs the queue in the background, several downloads at once, with one summary notification. */
 class DownloadService : Service() {
 
-    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
-    private var worker: Job? = null
-
-    @Volatile private var lastStartId = 0
-    private val lastSummary = AtomicLong(0)
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+    private var loop: Job? = null
+    private var lastStartId = 0
+    private lateinit var repo: DownloadRepository
+    private var lastNotifyAt = 0L
 
     override fun onBind(intent: Intent?): IBinder? = null
 
+    override fun onCreate() {
+        super.onCreate()
+        repo = DownloadRepository(applicationContext)
+    }
+
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         lastStartId = startId
-        if (intent?.action == ACTION_CANCEL_ALL) DownloadCenter.cancelAll()
-
-        // Must be called quickly after startForegroundService().
+        // A foreground service must call startForeground quickly after being started.
         ServiceCompat.startForeground(
-            this,
-            NOTIFICATION_ID,
-            progressNotification(this, "Preparing download…", 0f, ""),
-            ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC,
+            this, NOTIF_PROGRESS, buildSummary(), ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC,
         )
-        if (worker?.isActive != true) {
-            worker = scope.launch { runQueue() }
-        }
+        if (intent?.action == ACTION_CANCEL_ALL) DownloadCenter.cancelAll()
+        if (loop?.isActive != true) loop = scope.launch { runQueue() }
         return START_NOT_STICKY
     }
 
+    override fun onDestroy() {
+        scope.cancel()
+        super.onDestroy()
+    }
+
     private suspend fun runQueue() {
-        val repo = DownloadRepository(applicationContext)
-
-        // The engine unpacks on first launch; wait for it (max 2 minutes).
-        val ready = withTimeoutOrNull(120_000) { MediaGrabApp.instance.engineReady.first { it } } == true
-
         while (true) {
-            // coroutineScope waits until every download launched inside it has finished.
             coroutineScope {
                 while (true) {
-                    if (!ready) {
-                        DownloadCenter.nextQueued()?.let {
-                            DownloadCenter.setFailed(it.id, MediaGrabApp.instance.engineError.value ?: "Engine not ready")
-                        }
-                        if (!DownloadCenter.hasActive()) break
-                        continue
-                    }
-                    val max = Settings.concurrent.value.coerceIn(1, 5)
-                    if (DownloadCenter.runningCount() < max) {
-                        val item = DownloadCenter.nextQueued()
-                        if (item != null) {
-                            DownloadCenter.setRunning(item.id)   // claim it before launching
-                            launch { process(repo, item) }
+                    val next = if (DownloadCenter.runningCount() < Settings.concurrent.value) {
+                        DownloadCenter.nextQueued()
+                    } else null
+                    if (next != null) {
+                        if (Settings.wifiOnly.value && isMetered()) {
+                            DownloadCenter.setFailed(next.id, "Wi-Fi only is on. Connect to Wi-Fi and tap Retry.")
                             continue
                         }
+                        DownloadCenter.setRunning(next.id)       // so it is never picked twice
+                        launch { process(next) }
+                        continue
                     }
                     if (!DownloadCenter.hasActive()) break
+                    notifyNow(force = false)
                     delay(300)
                 }
             }
-            // Returns false if a newer start request arrived meanwhile: then loop again.
+            // false means a newer start request arrived while we were finishing: keep going.
             if (stopSelfResult(lastStartId)) break
         }
     }
 
-    private suspend fun process(repo: DownloadRepository, item: DownloadItem) {
-        if (Settings.wifiOnly.value && isMetered()) {
-            DownloadCenter.setFailed(item.id, "Wi-Fi only is on. Connect to Wi-Fi and retry.")
-            notifyFailed(item, "Wi-Fi only is on")
-            return
-        }
-        updateSummary(force = true)
-
+    private suspend fun process(item: DownloadItem) {
         try {
-            val uri = repo.download(item = item, options = Settings.options()) { p, eta ->
+            val uri = repo.download(item, Settings.options()) { p, eta ->
                 DownloadCenter.setProgress(item.id, p, eta)
-                updateSummary(force = false)
             }
-            if (DownloadCenter.get(item.id)?.status == Status.CANCELLED) {
-                // User cancelled just as it finished: honour the cancel, remove the file.
-                uri?.let { runCatching { contentResolver.delete(Uri.parse(it), null, null) } }
-                return
+            if (DownloadCenter.get(item.id)?.status == Status.RUNNING) {
+                DownloadCenter.setDone(item.id, uri)
+                notifyDone(item, true)
             }
-            DownloadCenter.setDone(item.id, uri)
-            notifyDone(item, uri)
         } catch (e: CancellationException) {
-            DownloadCenter.setFailed(item.id, "Interrupted")
             throw e
-        } catch (e: Throwable) {
-            if (DownloadCenter.get(item.id)?.status == Status.CANCELLED) return
-            val msg = friendlyError(e)
-            DownloadCenter.setFailed(item.id, msg)
-            notifyFailed(item, msg)
-        } finally {
-            updateSummary(force = true)
+        } catch (t: Throwable) {
+            if (DownloadCenter.get(item.id)?.status == Status.RUNNING) {
+                DownloadCenter.setFailed(item.id, friendlyError(t))
+                notifyDone(item, false)
+            }
         }
     }
 
-    /** One ongoing notification summarising every running download. */
-    private fun updateSummary(force: Boolean) {
-        val now = System.currentTimeMillis()
-        val last = lastSummary.get()
-        if (!force && now - last < 800) return
-        lastSummary.set(now)
+    // ---------------------------------------------------------- notifications
 
-        val running = DownloadCenter.items.value.filter { it.status == Status.RUNNING }
-        val waiting = DownloadCenter.queuedCount()
-        if (running.isEmpty() && waiting == 0) return
+    private fun openAppIntent(): PendingIntent {
+        val i = Intent(this, MainActivity::class.java)
+            .putExtra(MainActivity.EXTRA_OPEN_DOWNLOADS, true)
+            .addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP)
+        return PendingIntent.getActivity(this, 0, i, PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT)
+    }
 
-        val title = when {
-            running.size == 1 -> running[0].title
-            running.isEmpty() -> "Waiting to start…"
-            else -> "Downloading ${running.size} files"
+    private fun buildSummary(): Notification {
+        val items = DownloadCenter.items.value
+        val running = items.filter { it.status == Status.RUNNING }
+        val queued = items.count { it.status == Status.QUEUED }
+        val text = buildString {
+            append("${running.size} downloading")
+            if (queued > 0) append("  ·  $queued waiting")
         }
         val avg = if (running.isEmpty()) 0f else running.map { it.progress }.average().toFloat()
-        val extra = if (waiting > 0) "$waiting waiting" else ""
-        getSystemService(NotificationManager::class.java)
-            .notify(NOTIFICATION_ID, progressNotification(this, title, avg, extra))
+        val cancelAll = PendingIntent.getService(
+            this, 1,
+            Intent(this, DownloadService::class.java).setAction(ACTION_CANCEL_ALL),
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
+        )
+        return NotificationCompat.Builder(this, CH_PROGRESS)
+            .setSmallIcon(R.drawable.ic_download)
+            .setContentTitle("MediaGrab")
+            .setContentText(text)
+            .setSubText(running.firstOrNull()?.title)
+            .setProgress(100, (avg * 100).toInt(), running.isEmpty())
+            .setOngoing(true)
+            .setOnlyAlertOnce(true)
+            .setContentIntent(openAppIntent())
+            .addAction(0, "Cancel all", cancelAll)
+            .build()
     }
 
-    private fun notifyDone(item: DownloadItem, uri: String?) {
-        val builder = NotificationCompat.Builder(this, CHANNEL_DONE)
-            .setSmallIcon(android.R.drawable.stat_sys_download_done)
-            .setContentTitle("Download complete")
+    private fun notifyNow(force: Boolean) {
+        val now = System.currentTimeMillis()
+        if (!force && now - lastNotifyAt < 800) return
+        lastNotifyAt = now
+        getSystemService(NotificationManager::class.java).notify(NOTIF_PROGRESS, buildSummary())
+    }
+
+    private fun notifyDone(item: DownloadItem, ok: Boolean) {
+        val n = NotificationCompat.Builder(this, CH_DONE)
+            .setSmallIcon(R.drawable.ic_download)
+            .setContentTitle(if (ok) "Download complete" else "Download failed")
             .setContentText(item.title)
             .setAutoCancel(true)
-        if (uri != null) {
-            val view = Intent(Intent.ACTION_VIEW).apply {
-                setDataAndType(Uri.parse(uri), contentResolver.getType(Uri.parse(uri)) ?: "*/*")
-                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_GRANT_READ_URI_PERMISSION)
-            }
-            builder.setContentIntent(
-                PendingIntent.getActivity(this, item.id.hashCode(), view, PendingIntent.FLAG_IMMUTABLE),
-            )
-        } else {
-            builder.setContentIntent(openAppIntent(this))
-        }
-        getSystemService(NotificationManager::class.java).notify(item.id.hashCode(), builder.build())
-    }
-
-    private fun notifyFailed(item: DownloadItem, message: String) {
-        val n = NotificationCompat.Builder(this, CHANNEL_DONE)
-            .setSmallIcon(android.R.drawable.stat_notify_error)
-            .setContentTitle("Download failed")
-            .setContentText("${item.title}: $message")
-            .setStyle(NotificationCompat.BigTextStyle().bigText("${item.title}\n$message"))
-            .setContentIntent(openAppIntent(this))
-            .setAutoCancel(true)
+            .setContentIntent(openAppIntent())
             .build()
+        // Unique id per item so several finished downloads each keep their own notification.
         getSystemService(NotificationManager::class.java).notify(item.id.hashCode(), n)
     }
 
@@ -186,65 +161,42 @@ class DownloadService : Service() {
         return !caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED)
     }
 
-    override fun onDestroy() {
-        scope.cancel()
-        super.onDestroy()
-    }
-
     companion object {
-        const val CHANNEL_PROGRESS = "downloads_progress"
-        const val CHANNEL_DONE = "downloads_done"
-        const val NOTIFICATION_ID = 1001
-        const val ACTION_CANCEL_ALL = "com.example.mediagrab.CANCEL_ALL"
+        private const val CH_PROGRESS = "progress"
+        private const val CH_DONE = "done"
+        private const val NOTIF_PROGRESS = 1001
+        private const val ACTION_CANCEL_ALL = "com.example.mediagrab.CANCEL_ALL"
 
         fun createChannels(context: Context) {
             val nm = context.getSystemService(NotificationManager::class.java)
             nm.createNotificationChannel(
-                NotificationChannel(CHANNEL_PROGRESS, "Download progress", NotificationManager.IMPORTANCE_LOW),
+                NotificationChannel(CH_PROGRESS, "Downloads in progress", NotificationManager.IMPORTANCE_LOW),
             )
             nm.createNotificationChannel(
-                NotificationChannel(CHANNEL_DONE, "Download results", NotificationManager.IMPORTANCE_DEFAULT),
+                NotificationChannel(CH_DONE, "Finished downloads", NotificationManager.IMPORTANCE_DEFAULT),
             )
         }
 
-        fun openAppIntent(context: Context): PendingIntent {
-            val i = Intent(context, MainActivity::class.java).apply {
-                putExtra(MainActivity.EXTRA_OPEN_DOWNLOADS, true)
-                addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP)
-            }
-            return PendingIntent.getActivity(context, 0, i, PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT)
-        }
-
-        fun progressNotification(context: Context, title: String, progress: Float, subtitle: String): Notification {
-            val pct = (progress * 100).toInt().coerceIn(0, 100)
-            val text = if (progress <= 0f) "Starting…" else "$pct%"
-            val cancelAll = Intent(context, DownloadService::class.java).apply { action = ACTION_CANCEL_ALL }
-            return NotificationCompat.Builder(context, CHANNEL_PROGRESS)
-                .setSmallIcon(android.R.drawable.stat_sys_download)
-                .setContentTitle(title)
-                .setContentText(listOf(text, subtitle).filter { it.isNotBlank() }.joinToString("  ·  "))
-                .setProgress(100, pct, progress <= 0f)
-                .setOngoing(true)
-                .setOnlyAlertOnce(true)
-                .setContentIntent(openAppIntent(context))
-                .addAction(
-                    android.R.drawable.ic_menu_close_clear_cancel,
-                    "Cancel all",
-                    PendingIntent.getService(context, 7, cancelAll, PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT),
-                )
-                .build()
-        }
-
-        fun friendlyError(e: Throwable): String {
-            val m = e.message.orEmpty()
+        /** Turns yt-dlp's technical errors into something a person can act on. */
+        fun friendlyError(t: Throwable): String {
+            val raw = (t.message ?: t.toString()).trim()
+            val m = raw.lowercase()
             return when {
-                "Unsupported URL" in m -> "This link isn't supported."
-                "Sign in" in m || "login" in m.lowercase() -> "This content needs a login, which isn't supported."
-                "Private video" in m || "unavailable" in m.lowercase() -> "This content is unavailable."
-                "HTTP Error 403" in m || "Unable to extract" in m || "nsig" in m ->
-                    "Extraction failed. Update the engine in Settings and retry."
-                "No space left" in m -> "Not enough storage space."
-                else -> "Something went wrong: ${m.take(140)}"
+                "unsupported url" in m -> "This link is not supported."
+                "private video" in m || "sign in" in m || "login" in m || "log in" in m ->
+                    "This video is private or needs a login."
+                "age" in m && "restrict" in m -> "This video is age restricted."
+                "video unavailable" in m || "not available" in m && "format" !in m ->
+                    "This video is not available."
+                "requested format is not available" in m -> "That quality is not available. Pick another one."
+                "http error 403" in m || "forbidden" in m -> "The site refused the download (403). Try again later."
+                "http error 429" in m || "too many requests" in m -> "Too many requests. Wait a few minutes and retry."
+                "name resolution" in m || "unable to download webpage" in m || "timed out" in m ||
+                    "network is unreachable" in m || "urlopen error" in m ->
+                    "No internet connection or the site is not reachable."
+                "no space left" in m -> "Your phone is out of storage."
+                else -> raw.lineSequence().lastOrNull { it.isNotBlank() }
+                    ?.removePrefix("ERROR:")?.trim()?.take(200) ?: "Download failed"
             }
         }
     }

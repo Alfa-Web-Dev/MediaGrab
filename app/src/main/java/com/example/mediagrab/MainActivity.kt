@@ -84,3 +84,4 @@ class MainActivity : ComponentActivity() {
         const val EXTRA_OPEN_DOWNLOADS = "open_downloads"
     }
 }
+

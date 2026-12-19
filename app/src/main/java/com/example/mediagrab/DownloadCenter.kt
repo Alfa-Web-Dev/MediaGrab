@@ -52,8 +52,34 @@ object DownloadCenter {
             maxHeight = preset.maxHeight,
             audioFormat = preset.audioFormat,
             sizeBytes = preset.sizeBytes,
+            streams = preset.streams,
         )
         _items.update { it + item }
+        persist()
+        startService(context)
+    }
+
+    /** Queue many playlist entries at once with the same quality choice. */
+    fun enqueuePlaylist(context: Context, entries: List<PlaylistEntry>, preset: Preset) {
+        val base = System.currentTimeMillis()
+        val label = preset.label + if (preset.audioOnly) " audio" else ""
+        val newItems = entries.mapIndexed { i, e ->
+            DownloadItem(
+                id = UUID.randomUUID().toString(),
+                url = e.url,
+                title = e.title,
+                thumbnail = e.thumbnail,
+                presetLabel = label,
+                audioOnly = preset.audioOnly,
+                maxHeight = preset.maxHeight,
+                audioFormat = preset.audioFormat,
+                sizeBytes = 0L,
+                streams = 1,
+                // First entry gets the newest timestamp so it appears (and downloads) first.
+                createdAt = base - i,
+            )
+        }
+        _items.update { it + newItems }
         persist()
         startService(context)
     }
@@ -102,6 +128,7 @@ object DownloadCenter {
 
     fun get(id: String): DownloadItem? = _items.value.firstOrNull { it.id == id }
 
+    /** Queue order = order of insertion. */
     fun nextQueued(): DownloadItem? = _items.value.firstOrNull { it.status == Status.QUEUED }
 
     fun runningCount(): Int = _items.value.count { it.status == Status.RUNNING }
@@ -148,3 +175,4 @@ object DownloadCenter {
         ContextCompat.startForegroundService(context, Intent(context, DownloadService::class.java))
     }
 }
+

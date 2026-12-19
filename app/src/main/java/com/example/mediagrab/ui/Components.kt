@@ -92,3 +92,4 @@ private fun LetterBadge(name: String) {
         Text(name.take(1), style = MaterialTheme.typography.titleMedium, color = MaterialTheme.colorScheme.primary)
     }
 }
+

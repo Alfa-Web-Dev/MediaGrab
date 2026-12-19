@@ -3,6 +3,7 @@ package com.example.mediagrab
 import android.annotation.SuppressLint
 import android.content.Context
 import android.graphics.Bitmap
+import android.os.SystemClock
 import android.webkit.CookieManager
 import android.webkit.WebChromeClient
 import android.webkit.WebResourceRequest
@@ -15,8 +16,8 @@ import java.net.URLEncoder
 /**
  * Owns the WebView so the page survives switching between tabs.
  *
- * NOTE: the state flows are deliberately NOT called url/title/progress, because inside
- * WebView.apply { } those names would resolve to the WebView's own getUrl()/getTitle()/getProgress().
+ * NOTE: the state flows are deliberately NOT called url/title/progress, because inside a
+ * WebView those names would resolve to the WebView's own getUrl()/getTitle()/getProgress().
  */
 class BrowserController(context: Context) {
 
@@ -28,7 +29,19 @@ class BrowserController(context: Context) {
     /** True while we show the start page (site shortcuts) instead of a web page. */
     val atStart = MutableStateFlow(true)
 
+    /** False while the address bar and bottom navigation are tucked away (after scrolling down). */
+    val chromeVisible = MutableStateFlow(true)
+
+    private var lastToggle = 0L
+
     val webView: WebView = createWebView(context)
+
+    /** Shows or hides the bars and remembers when, see the scroll listener. */
+    fun setChrome(visible: Boolean) {
+        if (chromeVisible.value == visible) return
+        chromeVisible.value = visible
+        lastToggle = SystemClock.uptimeMillis()
+    }
 
     @SuppressLint("SetJavaScriptEnabled")
     private fun createWebView(context: Context): WebView {
@@ -42,6 +55,15 @@ class BrowserController(context: Context) {
         view.settings.setSupportMultipleWindows(false)
         CookieManager.getInstance().setAcceptThirdPartyCookies(view, true)
 
+        // Scrolling down hides the bars to give the page the whole screen; scrolling up brings them back.
+        view.setOnScrollChangeListener { _, _, scrollY, _, oldScrollY ->
+            // Hiding the bars resizes the page, which itself fires scroll events; ignore those
+            // for a moment so the bars do not flicker in a loop.
+            if (SystemClock.uptimeMillis() - lastToggle < 500) return@setOnScrollChangeListener
+            val dy = scrollY - oldScrollY
+            if (dy > 20) setChrome(false) else if (dy < -20) setChrome(true)
+        }
+
         view.webViewClient = object : WebViewClient() {
             override fun shouldOverrideUrlLoading(v: WebView, request: WebResourceRequest): Boolean {
                 // Only http(s) loads inside the browser; ignore app deep links (intent://, market://).
@@ -52,6 +74,7 @@ class BrowserController(context: Context) {
             override fun onPageStarted(v: WebView, pageUrl: String?, favicon: Bitmap?) {
                 currentUrl.value = pageUrl.orEmpty()
                 atStart.value = false
+                setChrome(true)
                 canGoForwardState.value = v.canGoForward()
             }
 
@@ -77,13 +100,17 @@ class BrowserController(context: Context) {
     fun load(input: String) {
         val target = normalize(input)
         atStart.value = false
+        setChrome(true)
         currentUrl.value = target
         webView.loadUrl(target)
     }
 
     fun reload() = webView.reload()
 
-    fun goStart() { atStart.value = true }
+    fun goStart() {
+        atStart.value = true
+        setChrome(true)
+    }
 
     /** Handles the system Back button. Returns false if there is nothing left to go back to. */
     fun back(): Boolean = when {

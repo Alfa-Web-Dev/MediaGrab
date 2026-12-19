@@ -67,3 +67,4 @@ fun MediaGrabTheme(content: @Composable () -> Unit) {
     }
     MaterialTheme(colorScheme = scheme, content = content)
 }
+

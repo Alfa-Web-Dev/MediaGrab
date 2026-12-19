@@ -43,7 +43,17 @@ If Android Studio shows a red error on `fileSize`, `fileSizeApproximate`, `tbr`,
 yt-dlp: Unlicense. youtubedl-android: GPL-3.0 (verify). FFmpeg: LGPL/GPL. Read `PUBLISHING.md` before releasing.
 Download only content you own or have permission to save.
 
-## Signed release via GitHub (professional way)
-See "Release steps" in the chat guide: create a keystore once, store it as 4 GitHub Secrets
-(KEYSTORE_BASE64, KEYSTORE_PASSWORD, KEY_ALIAS, KEY_PASSWORD), then push a tag like `v0.3.0`.
-The `Release APK` workflow builds, signs and publishes the APKs to GitHub Releases.
+## What's new in 0.4
+
+- Real artwork (PNG): intro screens, home banner, logo, empty states.
+- Header collapses and the bottom bar hides while you scroll; in the browser the address bar and bottom bar tuck away on scroll, with a button to bring them back.
+- Playlists: pick the videos you want and one quality for all.
+- Clipboard banner, Share-to-MediaGrab, speed limit, fast mode, "play everywhere" mode, open/share saved files, download filters.
+- Automatic yt-dlp engine updates (once a day) plus a manual button.
+
+## Build the APK on GitHub (no Android Studio needed)
+
+1. Upload the contents of this folder to a GitHub repository (the `.github` folder must be included).
+2. Open the **Actions** tab, choose **Build APK**, and wait for the green tick (about 8–15 minutes the first time).
+3. Open the finished run, download **MediaGrab-debug-apk** under *Artifacts*, unzip it and install `app-universal-debug.apk` (or the arm64 one) on your phone.
+4. If the run fails, download the **build-reports** artifact or copy the red error lines and send them over.
