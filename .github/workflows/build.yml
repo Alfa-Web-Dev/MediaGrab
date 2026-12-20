@@ -28,8 +28,8 @@ jobs:
       - name: Upload APKs
         uses: actions/upload-artifact@v4
         with:
-          name: MediaGrab-debug-apk
-          path: app/build/outputs/apk/debug/*.apk
+          name: MediaGrab-apk
+          path: app/build/outputs/apk/debug/*arm64-v8a*.apk
           if-no-files-found: error
 
       - name: Upload build reports (only if the build failed)

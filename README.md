@@ -55,5 +55,5 @@ Download only content you own or have permission to save.
 
 1. Upload the contents of this folder to a GitHub repository (the `.github` folder must be included).
 2. Open the **Actions** tab, choose **Build APK**, and wait for the green tick (about 8–15 minutes the first time).
-3. Open the finished run, download **MediaGrab-debug-apk** under *Artifacts*, unzip it and install `app-universal-debug.apk` (or the arm64 one) on your phone.
+3. Open the finished run, download **MediaGrab-apk** under *Artifacts*, unzip it and install the `arm64-v8a` APK on your phone.
 4. If the run fails, download the **build-reports** artifact or copy the red error lines and send them over.
